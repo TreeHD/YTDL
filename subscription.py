@@ -140,8 +140,6 @@ class SubscriptionMonitor:
                     continue
                 
                 logger.info(f"New video found: {video['title']} from {channel_name}")
-                mark_video_processed(video_id, channel_id, video['title'])
-                
                 for sub in subscribers:
                     status_msg = await self._notify(
                         sub['chat_id'],
@@ -149,8 +147,7 @@ class SubscriptionMonitor:
                         f"📹 {html.escape(str(video['title']))}\n\n"
                         f"⬇️ Starting download ({sub['max_quality']}p)...",
                     )
-                    # The video is already marked processed, so it must be
-                    # queued even when the notification could not be sent.
+                    # Persist the queue entry even if notification failed.
                     await self.request_queue.put((
                         sub['chat_id'],
                         video['url'],
@@ -159,6 +156,7 @@ class SubscriptionMonitor:
                         status_msg,
                         channel_name
                     ))
+                mark_video_processed(video_id, channel_id, video['title'])
         except Exception as e:
             logger.error(f"Error checking videos for {channel_id}: {e}")
 

@@ -5,6 +5,8 @@ A Telegram bot for downloading videos from YouTube and other platforms.
 """
 
 import asyncio
+import os
+import reliability
 import logging
 from functools import partial
 
@@ -13,7 +15,7 @@ from telegram.ext import (
     CallbackQueryHandler, filters
 )
 
-from config import load_config, DOWNLOAD_DIR, check_ffmpeg, clear_downloads
+from config import load_config, DOWNLOAD_DIR, check_ffmpeg
 from database import init_db
 from handlers import (
     start, handle_music_command, handle_mp3_command, handle_quality_command,
@@ -40,8 +42,8 @@ logger = logging.getLogger(__name__)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 # Global queues
-request_queue = asyncio.Queue()
-playlist_queue = asyncio.Queue()
+request_queue = reliability.TrackedQueue('download')
+playlist_queue = reliability.TrackedQueue('playlist')
 
 def main():
     """Main entry point."""
@@ -55,8 +57,12 @@ def main():
     # Initialize database
     init_db()
     
-    # Clear downloads on startup for fresh state
-    clear_downloads()
+    # Retain interrupted recordings and pending uploads.
+    reliability.initialize()
+    try:
+        os.unlink(reliability.HEARTBEAT)
+    except FileNotFoundError:
+        pass
     
     api_url = config.get('api_url', 'https://api.telegram.org/bot')
     
@@ -75,6 +81,14 @@ def main():
         print(f"Using API Server: {api_url}")
         
     application = builder.build()
+
+    async def report_error(update, context):
+        logger.error('Unhandled Telegram handler error', exc_info=context.error)
+        chat = getattr(update, 'effective_chat', None)
+        if chat:
+            reliability.STORE.notice(chat.id, '🔥 YTDL request failed: ' + reliability.clean(context.error))
+
+    application.add_error_handler(report_error)
     
     # --- Register Handlers ---
     
@@ -156,6 +170,10 @@ def main():
             request_queue, playlist_queue
         )
 
+        recovered = reliability.STORE.recover()
+        logger.info('Recovered %s interrupted tasks', recovered)
+        task_holders['notification_task'] = asyncio.create_task(reliability.notification_worker(app.bot))
+
         # Start queue processors
         task_holders['queue_task'] = asyncio.create_task(process_queue(app, request_queue))
         task_holders['playlist_task'] = asyncio.create_task(process_playlist_queue(app, playlist_queue))
@@ -174,6 +192,7 @@ def main():
         monitor = SubscriptionMonitor(app, request_queue)
         await monitor.start()
         task_holders['subscription_monitor'] = monitor
+        task_holders['heartbeat_task'] = asyncio.create_task(reliability.heartbeat_worker(task_holders, monitor))
         
         logger.info("All background tasks started.")
 
@@ -187,7 +206,7 @@ def main():
         await stop_upload_retry_tasks()
         
         # Cancel queue tasks
-        for task_name in ['queue_task', 'playlist_task', 'upload_retry_task', 'daily_upgrade_task']:
+        for task_name in ['heartbeat_task', 'notification_task', 'queue_task', 'playlist_task', 'upload_retry_task', 'daily_upgrade_task']:
             task = task_holders.get(task_name)
             if task and not task.done():
                 logger.info(f"Canceling {task_name}...")

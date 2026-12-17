@@ -100,8 +100,8 @@ class BackgroundStatusPublisher:
         self._backlog = collections.deque()
         self._task = None
 
-    def publish(self, message, text, reply_markup=None):
-        self._backlog.append((message, text, reply_markup))
+    def publish(self, message, text, reply_markup=None, *, on_ack=None):
+        self._backlog.append((message, text, reply_markup, on_ack))
         while len(self._backlog) > self.MAX_BACKLOG:
             self._backlog.popleft()
         if self._task is None or self._task.done():
@@ -128,9 +128,11 @@ class BackgroundStatusPublisher:
         network_failures = 0
         while self._backlog:
             item = self._backlog.popleft()
-            message, text, reply_markup = item
+            message, text, reply_markup, on_ack = item
             try:
                 await self._editor.edit(message, text, reply_markup, wait_on_flood=False)
+                if on_ack:
+                    on_ack()
                 network_failures = 0
             except RetryAfter as exc:
                 delay = _retry_seconds(exc)

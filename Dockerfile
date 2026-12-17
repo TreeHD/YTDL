@@ -31,6 +31,7 @@ COPY queue_processor.py .
 COPY live_archive.py .
 COPY subscription.py .
 COPY telegram_utils.py .
+COPY reliability.py .
 COPY upgrader.py .
 COPY docker-entrypoint.sh .
 
