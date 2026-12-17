@@ -90,6 +90,14 @@ class Journal:
                        (RUN_ID, 'Awaiting manual upload retry', time.time(), row['id']))
             self.insert_notice(db, row['chat'], text, markup=markup)
 
+    def expire_upload(self, key, chat, job_id, text):
+        with self.connect() as db:
+            db.execute("DELETE FROM tasks WHERE id=?", (key,))
+            # Drop queued messages containing an obsolete retry button.
+            db.execute("DELETE FROM outbox WHERE instr(markup, ?) > 0",
+                       ('retryupload:' + job_id + '"',))
+            self.insert_notice(db, chat, text)
+
     def recover(self):
         """Atomically turn unfinished old-process tasks into pending notices."""
         with self.connect() as db:
@@ -100,7 +108,7 @@ class Journal:
                     f"🚨 YTDL task interrupted by a restart.\nType: {row['kind']}\n"
                     f"Last status: {row['stage']}\nLast active: {stamp}\n"
                     f"Task: {row['id']}\nSource: {row['url']}\n"
-                    "Existing files were not cleared on startup. Submit the request again if needed.",
+                    "Unfinished files may be retained temporarily, then cleaned up automatically. Submit the request again if needed.",
                     row['message'])
                 db.execute("DELETE FROM tasks WHERE id=?", (row['id'],))
             return len(rows)
