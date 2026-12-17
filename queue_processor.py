@@ -490,6 +490,7 @@ async def process_live_stream_tracked(*args, on_finished=None, journal_id=None):
         logger.exception('Detached live worker failed')
         if reliability.STORE:
             reliability.STORE.notice(args[1], f'🔥 Live recording error: {reliability.clean(exc)}')
+        raise
     finally:
         if not interrupted:
             reliability.finish(journal_id)
