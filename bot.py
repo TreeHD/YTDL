@@ -29,6 +29,7 @@ from handlers import (
 from queue_processor import (
     process_queue, process_playlist_queue, has_active_downloads,
     start_upload_retry_worker, stop_upload_retry_tasks, retry_upload_job, restore_upload_jobs,
+    collect_downloads, download_storage_worker,
 )
 from subscription import SubscriptionMonitor
 from upgrader import daily_upgrade_loop
@@ -173,6 +174,8 @@ def main():
         restore_upload_jobs(app)
         recovered = reliability.STORE.recover()
         logger.info('Recovered %s interrupted tasks', recovered)
+        collect_downloads()
+        task_holders['storage_task'] = asyncio.create_task(download_storage_worker())
         task_holders['notification_task'] = asyncio.create_task(reliability.notification_worker(app.bot))
 
         # Start queue processors
@@ -207,7 +210,7 @@ def main():
         await stop_upload_retry_tasks()
         
         # Cancel queue tasks
-        for task_name in ['heartbeat_task', 'notification_task', 'queue_task', 'playlist_task', 'upload_retry_task', 'daily_upgrade_task']:
+        for task_name in ['heartbeat_task', 'storage_task', 'notification_task', 'queue_task', 'playlist_task', 'upload_retry_task', 'daily_upgrade_task']:
             task = task_holders.get(task_name)
             if task and not task.done():
                 logger.info(f"Canceling {task_name}...")
