@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from cookie_manager import cookie_snapshot
 from download_errors import classify_error, error_hint, diagnostic_error, DownloadDiagnosticError
 
+import storage_gc
 from config import DOWNLOAD_DIR, get_proxy_list, load_config, get_ffmpeg_command, get_cookie_file
 
 logger = logging.getLogger(__name__)
@@ -425,15 +426,28 @@ def get_latest_videos(channel_id, limit=5):
     return list(all_videos.values())[:limit]
 
 # --- Main Download Function ---
+@storage_gc.protects_general
 def download_content(url, progress_callback=None, audio_only=False, audio_format='m4a', max_height=1080, task_id=None, cancelled_tasks=None):
     """Download content with proxy rotation on geo-restriction errors."""
     proxy_list = get_proxy_list()
     last_error = None
     
+    disk_error = storage_gc.admission_error()
+    if disk_error:
+        raise DownloadDiagnosticError(disk_error)
+    last_disk_check = 0.0
+
     # Track actual downloaded filename from progress hook
     actual_downloaded = [None]
     
     def progress_adapter(d):
+        nonlocal last_disk_check
+        now = time.monotonic()
+        if now - last_disk_check >= 5 or d.get('status') == 'finished':
+            last_disk_check = now
+            disk_error = storage_gc.admission_error()
+            if disk_error:
+                raise DownloadDiagnosticError(disk_error)
         if task_id and cancelled_tasks and task_id in cancelled_tasks:
             raise Exception("Download cancelled by user")
         if d.get('status') == 'finished':
