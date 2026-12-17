@@ -37,6 +37,7 @@ from uploader import (
 from handlers import cancelled_tasks, stopped_tasks
 from telegram_utils import tg_retry, BackgroundStatusPublisher, StatusMessageEditor
 import reliability
+import storage_gc
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,8 @@ _upload_retry_wakeup = None
 _upload_retry_jobs = {}
 _upload_retry_counter = itertools.count()
 _upload_retry_tasks = set()
+_live_gc_chats = {}
+_disk_stopped = set()
 
 
 @dataclass
@@ -91,6 +94,7 @@ class UploadJob:
     completed: bool = False
     auto_retry_expired: bool = False
     in_flight: bool = False
+    retained_since: float = None
 
 
 def _safe_remove(path):
@@ -128,6 +132,10 @@ def _retry_delay(error, retry_count):
 async def _schedule_upload_retry(job, error):
     """Keep failed media on disk and schedule its next background attempt."""
     global _upload_retry_queue, _upload_retry_wakeup
+
+    if job.retained_since is None:
+        job.retained_since = time.time()
+    reliability.update('upload:' + job.job_id, 'Upload awaiting retry', payload=_upload_checkpoint(job))
 
     if isinstance(error, UploadPermanentError):
         job.auto_retry_expired = True
@@ -305,7 +313,7 @@ def _upload_checkpoint(job):
     return {name: getattr(job, name) for name in (
         'source_file_path', 'files_to_upload', 'title', 'url', 'audio_only',
         'channel_name', 'reply_to_message_id', 'thumb_path', 'allow_audio_download',
-        'job_id', 'next_part_index', 'in_flight',
+        'job_id', 'next_part_index', 'in_flight', 'retained_since',
     )}
 
 
@@ -323,6 +331,8 @@ def restore_upload_jobs(application):
     for row in reliability.STORE.previous_uploads():
         try:
             job = UploadJob(application=application, chat_id=row['chat'], **json.loads(row['payload']))
+            if job.retained_since is None:
+                job.retained_since = row['updated']
             if job.next_part_index >= len(job.files_to_upload):
                 _cleanup_completed_upload(job)
                 reliability.finish(row['id'])
@@ -335,6 +345,7 @@ def restore_upload_jobs(application):
                 "🔁 Retry upload now", callback_data=f"retryupload:{job.job_id}")]])
             warning = ("\nThe last part may already have reached Telegram; retrying it could duplicate it."
                        if job.in_flight else "")
+            reliability.update(row['id'], 'Restoring upload', payload=_upload_checkpoint(job))
             reliability.STORE.restore(row, f"🚨 Upload interrupted by restart: {job.title}\n"
                 f"Confirmed parts: {job.next_part_index}/{len(job.files_to_upload)}.\n"
                 "Remaining files retained. Tap Retry upload now to resume." + warning,
@@ -458,6 +469,49 @@ async def retry_upload_job(job_id):
     return True, "Retrying upload now."
 
 
+def _expire_upload_job(job, reason):
+    text = (f"⚠️ Upload retry removed ({reason}): {job.title}\n"
+            "Retained files will be cleaned up. Submit the request again if needed.")
+    if reliability.STORE:
+        reliability.STORE.expire_upload('upload:' + job.job_id, job.chat_id, job.job_id, text)
+    job.retry_generation += 1
+    _upload_retry_jobs.pop(job.job_id, None)
+    if _upload_retry_wakeup:
+        _upload_retry_wakeup.set()
+
+
+def collect_downloads(policy=None):
+    policy = policy or storage_gc.Policy.from_env()
+    count, size = storage_gc.collect(DOWNLOAD_DIR, policy, _upload_retry_jobs,
+                                     set(active_live_tasks), _expire_upload_job)
+    if count:
+        logger.info("Download GC removed %s files (%.2f MiB)", count, size / 1024**2)
+    return count, size
+
+
+async def download_storage_worker():
+    policy = storage_gc.Policy.from_env()
+    last_gc = time.monotonic()
+    while True:
+        await asyncio.sleep(15)
+        try:
+            percent, _ = storage_gc.usage(DOWNLOAD_DIR, policy)
+            if percent >= policy.soft or time.monotonic() - last_gc >= policy.interval:
+                collect_downloads(policy)
+                last_gc = time.monotonic()
+                percent, _ = storage_gc.usage(DOWNLOAD_DIR, policy)
+            if percent >= policy.hard:
+                for task_id, chat in list(_live_gc_chats.items()):
+                    if task_id in _disk_stopped or task_id in stopped_tasks or task_id in cancelled_tasks:
+                        continue
+                    if reliability.STORE:
+                        reliability.STORE.notice(chat, f"⚠️ Disk usage {percent:.1f}%: stopping live recording to protect storage. Recorded segments will be finalized/uploaded where possible.")
+                    _disk_stopped.add(task_id)
+                    stopped_tasks.add(task_id)
+        except Exception:
+            logger.exception("Download storage maintenance failed")
+
+
 def has_active_downloads(request_queue, playlist_queue):
     """Return whether a queued, processing, uploading, or live task exists."""
     request_active = getattr(request_queue, '_unfinished_tasks', 0)
@@ -475,6 +529,7 @@ async def process_live_stream_tracked(*args, on_finished=None, journal_id=None):
     """
     task_id = args[5]
     active_live_tasks.add(task_id)
+    _live_gc_chats[task_id] = args[1]
     outcome = 'error'
     interrupted = False
     try:
@@ -495,6 +550,8 @@ async def process_live_stream_tracked(*args, on_finished=None, journal_id=None):
         if not interrupted:
             reliability.finish(journal_id)
         active_live_tasks.discard(task_id)
+        _live_gc_chats.pop(task_id, None)
+        _disk_stopped.discard(task_id)
         if on_finished:
             try:
                 on_finished(outcome)
@@ -602,6 +659,7 @@ async def process_queue(application, request_queue):
             _free_memory()
 
 
+@storage_gc.protects_general
 async def _process_queue_item(application, task, journal_id):
     try:
         status_msg_passed = None
@@ -664,6 +722,13 @@ async def _process_queue_item(application, task, journal_id):
                 reliability.acknowledge(notice)
             except Exception as e:
                 logger.warning(f"Failed to update status: {e}")
+
+        disk_error = storage_gc.admission_error()
+        if disk_error:
+            await update_status_msg('❌ ' + disk_error, force=True)
+            if on_live_finished:
+                on_live_finished('error')
+            return
 
         # Initial Live Detection (from queue flag)
         if is_live:
@@ -1327,6 +1392,14 @@ async def process_live_stream(application, chat_id, url, message_id, status_msg,
             if task_id in stopped_tasks:
                 return None, None, 'stopped'
 
+            if task_id in _live_gc_chats and storage_gc.admission_error():
+                if task_id not in _disk_stopped:
+                    if reliability.STORE:
+                        reliability.STORE.notice(chat_id, '⚠️ Disk space low: stopping live recording before reconnecting.')
+                    _disk_stopped.add(task_id)
+                stopped_tasks.add(task_id)
+                return None, None, 'stopped'
+
             round_proxies = _proxy_round(get_proxy_list(), previous_proxy)
             process, used_proxy = await _start_recording(part_path, round_proxies)
             if process is not None:
@@ -1761,6 +1834,7 @@ async def process_playlist_queue(application, playlist_queue):
             _free_memory()
 
 
+@storage_gc.protects_general
 async def _process_playlist_queue_item(application, task, journal_id):
     try:
         status_msg_passed = None
@@ -1808,6 +1882,10 @@ async def _process_playlist_queue_item(application, task, journal_id):
             except Exception as e:
                 logger.warning(f"Failed to update status: {e}")
 
+        disk_error = storage_gc.admission_error()
+        if disk_error:
+            await update_status_msg("❌ " + disk_error, show_cancel=False)
+            return
         await update_status_msg("📋 Getting playlist info...")
         loop = asyncio.get_running_loop()
 
@@ -1858,6 +1936,10 @@ async def _process_playlist_queue_item(application, task, journal_id):
             failed_count = 0
             pending_count = 0
             for i, entry in enumerate(entries):
+                disk_error = storage_gc.admission_error()
+                if disk_error:
+                    await update_status_msg(f'❌ Playlist stopped after {i}/{total_videos} attempted: {disk_error}', show_cancel=False)
+                    return
                 if task_id in cancelled_tasks:
                     await update_status_msg("❌ Playlist cancelled.")
                     cancelled_tasks.discard(task_id)
@@ -1905,10 +1987,8 @@ async def _process_playlist_queue_item(application, task, journal_id):
                         reliability.acknowledge(notice)
                     except Exception:
                         logger.warning('Playlist skip notification deferred', exc_info=True)
-                    if v_id:
-                        for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"*{v_id}*")):
-                            try: os.remove(f)
-                            except: pass
+                    # Shared ID-based filenames may belong to another task.
+                    # Let the retention collector remove inactive leftovers.
                     continue
 
             

@@ -552,3 +552,22 @@ python3 -m unittest discover -s tests
 - [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot)
 - [FFmpeg](https://ffmpeg.org/)
 - [Telegram Bot API Server](https://github.com/tdlib/telegram-bot-api)
+
+
+### Download storage retention
+
+The bot runs download garbage collection on startup and every 5 minutes by default.
+Interrupted live files and failed uploads are retained for up to 24 hours; other
+inactive files are retained for 1 hour (file TTLs use modification time, retry TTLs
+start at the first failed upload). Active recording/download/upload files are protected.
+When disk or MAX_DISK_GB usage reaches 85%, the oldest inactive files are reclaimed first;
+idle upload retries may be invalidated with a Telegram notice if more space is needed.
+At 95%, new downloads are refused and active downloads/live recordings are asked to stop.
+Final remuxing/uploads may still require disk space; this is best-effort protection,
+not a filesystem quota. During ordinary downloads, shared ID-based filenames are
+conservatively protected as a group, so cleanup may be delayed until idle.
+
+Settings: DOWNLOAD_GC_INTERVAL_SECONDS (300), DOWNLOAD_LIVE_TTL_SECONDS (86400),
+DOWNLOAD_ORPHAN_TTL_SECONDS (3600), DOWNLOAD_UPLOAD_TTL_SECONDS (86400),
+DOWNLOAD_DISK_SOFT_PERCENT (85), DOWNLOAD_DISK_HARD_PERCENT (95).
+MAX_DISK_GB remains an optional separate limit (0 disables the size quota).

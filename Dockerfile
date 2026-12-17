@@ -32,6 +32,7 @@ COPY live_archive.py .
 COPY subscription.py .
 COPY telegram_utils.py .
 COPY reliability.py .
+COPY storage_gc.py .
 COPY upgrader.py .
 COPY docker-entrypoint.sh .
 

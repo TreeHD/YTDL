@@ -8,6 +8,8 @@ import gc
 import asyncio
 import time
 import logging
+import storage_gc
+import reliability
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ContextTypes
@@ -598,6 +600,7 @@ async def fromstart_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
     query = update.callback_query
     await tg_retry(query.answer, "From-start archive is already running.")
 
+@storage_gc.protects_general
 async def audio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle Audio download button callback."""
     query = update.callback_query
@@ -614,6 +617,16 @@ async def audio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     url = data[6:]
+    disk_error = storage_gc.admission_error()
+    if disk_error:
+        text = '❌ ' + disk_error
+        notice = reliability.remember_notice(chat_id, text)
+        try:
+            await tg_retry(context.bot.send_message, chat_id=chat_id, text=text)
+            reliability.acknowledge(notice)
+        except Exception:
+            logger.warning('Disk warning deferred', exc_info=True)
+        return
     
     await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
         [InlineKeyboardButton("🎵 Converting to Audio...", callback_data="noop")]
@@ -678,7 +691,13 @@ async def audio_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
     except Exception as e:
         logger.error(f"Audio conversion failed: {e}")
-        await context.bot.send_message(chat_id=chat_id, text=f"❌ Audio download failed: {e}")
+        text = f"❌ Audio download failed: {e}"
+        notice = reliability.remember_notice(chat_id, text)
+        try:
+            await tg_retry(context.bot.send_message, chat_id=chat_id, text=text)
+            reliability.acknowledge(notice)
+        except Exception:
+            logger.warning("Audio failure notice deferred", exc_info=True)
         retry_cb = f"audio:{url}"
         if len(retry_cb.encode('utf-8')) <= 64:
             await query.edit_message_reply_markup(reply_markup=InlineKeyboardMarkup([
