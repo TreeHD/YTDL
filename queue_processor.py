@@ -8,6 +8,7 @@ import glob
 import itertools
 import secrets
 import signal
+import json
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from dataclasses import dataclass, field
@@ -89,6 +90,7 @@ class UploadJob:
     running: bool = False
     completed: bool = False
     auto_retry_expired: bool = False
+    in_flight: bool = False
 
 
 def _safe_remove(path):
@@ -299,6 +301,49 @@ def _cleanup_completed_upload(job):
         _safe_remove(path)
 
 
+def _upload_checkpoint(job):
+    return {name: getattr(job, name) for name in (
+        'source_file_path', 'files_to_upload', 'title', 'url', 'audio_only',
+        'channel_name', 'reply_to_message_id', 'thumb_path', 'allow_audio_download',
+        'job_id', 'next_part_index', 'in_flight',
+    )}
+
+
+async def _restored_upload_status(job, text, force=False, retry_job_id=None):
+    if reliability.STORE and (reliability.is_critical(text) or text.startswith('✅ Upload complete')):
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+            "🔁 Retry upload now", callback_data=f"retryupload:{retry_job_id}")]]) if retry_job_id else None
+        reliability.STORE.notice(job.chat_id, text, markup=keyboard.to_dict() if keyboard else None)
+
+
+def restore_upload_jobs(application):
+    """Offer manual retry after restart; do not silently resend uncertain parts."""
+    if not reliability.STORE:
+        return
+    for row in reliability.STORE.previous_uploads():
+        try:
+            job = UploadJob(application=application, chat_id=row['chat'], **json.loads(row['payload']))
+            if job.next_part_index >= len(job.files_to_upload):
+                _cleanup_completed_upload(job)
+                reliability.finish(row['id'])
+                continue
+            if not all(os.path.isfile(path) for path in job.files_to_upload[job.next_part_index:]):
+                continue
+            job.update_status_func = lambda text, force=False, retry_job_id=None, job=job: _restored_upload_status(job, text, force, retry_job_id)
+            job.auto_retry_expired = True
+            keyboard = InlineKeyboardMarkup([[InlineKeyboardButton(
+                "🔁 Retry upload now", callback_data=f"retryupload:{job.job_id}")]])
+            warning = ("\nThe last part may already have reached Telegram; retrying it could duplicate it."
+                       if job.in_flight else "")
+            reliability.STORE.restore(row, f"🚨 Upload interrupted by restart: {job.title}\n"
+                f"Confirmed parts: {job.next_part_index}/{len(job.files_to_upload)}.\n"
+                "Remaining files retained. Tap Retry upload now to resume." + warning,
+                keyboard.to_dict())
+            _upload_retry_jobs[job.job_id] = job
+        except Exception:
+            logger.exception("Could not restore upload job %s", row['id'])
+
+
 async def _execute_upload_job(job):
     """Run a job from its first unfinished part through completion or deferral."""
     try:
@@ -309,6 +354,8 @@ async def _execute_upload_job(job):
                 f"⬆️ Uploading {'audio' if job.audio_only else f'part {part_number}/{len(job.files_to_upload)}'}...",
             )
             try:
+                job.in_flight = True
+                reliability.update('upload:' + job.job_id, f'Uploading part {part_number}/{len(job.files_to_upload)}', payload=_upload_checkpoint(job))
                 await _upload_one_part(job, job.next_part_index)
             except Exception as exc:
                 logger.error("Upload failed for job %s part %s: %s", job.job_id, part_number, exc)
@@ -316,7 +363,8 @@ async def _execute_upload_job(job):
                 await _schedule_upload_retry(job, exc)
                 return False
             job.next_part_index += 1
-            reliability.update('upload:' + job.job_id, f'Uploaded {job.next_part_index}/{len(job.files_to_upload)} parts')
+            job.in_flight = False
+            reliability.update('upload:' + job.job_id, f'Uploaded {job.next_part_index}/{len(job.files_to_upload)} parts', payload=_upload_checkpoint(job))
 
         await _update_upload_job_status(job, "🧹 Cleaning up...", show_retry=False)
         _cleanup_completed_upload(job)
@@ -506,7 +554,7 @@ async def handle_upload(application, chat_id, file_path, title, url, audio_only=
             allow_audio_download=allow_audio_download,
         )
         reliability.register('upload:' + job.job_id, chat_id, 'upload', url,
-                             stage=f'Uploading 0/{len(files_to_upload)} parts')
+                             stage=f'Uploading 0/{len(files_to_upload)} parts', payload=_upload_checkpoint(job))
         _upload_retry_jobs[job.job_id] = job
         completed = await _run_upload_job(job)
         return completed
@@ -516,7 +564,12 @@ async def handle_upload(application, chat_id, file_path, title, url, audio_only=
         if update_status_func:
             await update_status_func(error_text, force=True)
         else:
-            await tg_retry(application.bot.send_message, chat_id=chat_id, text=error_text)
+            notice = reliability.remember_notice(chat_id, error_text)
+            try:
+                await tg_retry(application.bot.send_message, chat_id=chat_id, text=error_text)
+                reliability.acknowledge(notice)
+            except Exception:
+                logger.warning('Upload error notification deferred', exc_info=True)
         # Never remove media on an upload failure.  If construction failed
         # before a job was registered, this is still safer than data loss.
         return False
@@ -652,7 +705,7 @@ async def _process_queue_item(application, task, journal_id):
                 can_download, remaining_gb = check_disk_space(estimated_mb)
                 if not can_download:
                     await update_status_msg(f"❌ Low disk space! Need {estimated_mb/1024:.1f}GB, have {remaining_gb:.1f}GB.", force=True)
-                    continue
+                    return
 
         if task_id in cancelled_tasks:
             if status_msg:
@@ -688,7 +741,7 @@ async def _process_queue_item(application, task, journal_id):
         except Exception as e:
             # Cleanup potential partial files on failure
             logger.error(f"Download failed for {url}: {e}")
-            _cleanup_partial_downloads()
+            # Avoid deleting partial files belonging to other active tasks.
 
             await update_status_msg(f"❌ Download failed: {e}", force=True)
             return
@@ -1801,12 +1854,13 @@ async def _process_playlist_queue_item(application, task, journal_id):
             mode_str = f"Audio {audio_format.upper()}" if audio_only else f"{max_height}p"
             await update_status_msg(f"📋 Playlist: {playlist_title}\n🎬 Found {total_videos} videos.\n🚀 Starting sequential process ({mode_str})...")
             
+            failed_count = 0
+            pending_count = 0
             for i, entry in enumerate(entries):
                 if task_id in cancelled_tasks:
                     await update_status_msg("❌ Playlist cancelled.")
                     cancelled_tasks.discard(task_id)
-                    _cleanup_partial_downloads()
-                    break
+                    return
 
                 v_url = entry['url']
                 v_title = entry['title']
@@ -1825,10 +1879,31 @@ async def _process_playlist_queue_item(application, task, journal_id):
                         None,
                         lambda: download_content(v_url, progress_cb, audio_only=audio_only, audio_format=audio_format, max_height=max_height, task_id=task_id, cancelled_tasks=cancelled_tasks)
                     )
-                    await handle_upload(application, chat_id, file_path, title, v_url, audio_only, update_status_func=update_status_msg, reply_to_message_id=message_id, thumb_path=thumb_path)
+                    async def video_upload_status(text, force=False, retry_job_id=None, msg=status_msg):
+                        markup = InlineKeyboardMarkup([[InlineKeyboardButton('🔁 Retry upload now', callback_data=f'retryupload:{retry_job_id}')]]) if retry_job_id else None
+                        notice = reliability.remember_notice(chat_id, text, markup)
+                        try:
+                            if msg:
+                                await tg_retry(msg.edit_text, text, reply_markup=markup)
+                            else:
+                                await tg_retry(application.bot.send_message, chat_id=chat_id, text=text, reply_markup=markup)
+                            reliability.acknowledge(notice)
+                        except Exception:
+                            logger.warning('Playlist upload status deferred', exc_info=True)
+                    completed = await handle_upload(application, chat_id, file_path, title, v_url, audio_only, update_status_func=video_upload_status, reply_to_message_id=message_id, thumb_path=thumb_path)
+                    if not completed:
+                        pending_count += 1
+                        status_msg = None
                 except Exception as e:
                     logger.error(f"Failed for video {i+1}: {e}")
-                    await application.bot.send_message(chat_id=chat_id, text=f"⚠️ Skipped {v_title[:30]}: {e}")
+                    failed_count += 1
+                    text = f"⚠️ Skipped {v_title[:30]}: {e}"
+                    notice = reliability.remember_notice(chat_id, text)
+                    try:
+                        await tg_retry(application.bot.send_message, chat_id=chat_id, text=text)
+                        reliability.acknowledge(notice)
+                    except Exception:
+                        logger.warning('Playlist skip notification deferred', exc_info=True)
                     if v_id:
                         for f in glob.glob(os.path.join(DOWNLOAD_DIR, f"*{v_id}*")):
                             try: os.remove(f)
@@ -1836,7 +1911,10 @@ async def _process_playlist_queue_item(application, task, journal_id):
                     continue
 
             
-            await update_status_msg(f"✨ Playlist complete! Finished {total_videos} videos.", send_new=True)
+            if failed_count or pending_count:
+                await update_status_msg(f"⚠️ Playlist ended: {total_videos-failed_count-pending_count}/{total_videos} delivered; {failed_count} failed, {pending_count} pending uploads.", show_cancel=False, send_new=True)
+            else:
+                await update_status_msg(f"✨ Playlist complete! Finished {total_videos} videos.", show_cancel=False, send_new=True)
 
         except Exception as e:
             await update_status_msg(f"❌ Failed to get playlist info: {e}")

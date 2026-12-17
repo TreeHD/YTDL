@@ -28,7 +28,7 @@ from handlers import (
 )
 from queue_processor import (
     process_queue, process_playlist_queue, has_active_downloads,
-    start_upload_retry_worker, stop_upload_retry_tasks, retry_upload_job,
+    start_upload_retry_worker, stop_upload_retry_tasks, retry_upload_job, restore_upload_jobs,
 )
 from subscription import SubscriptionMonitor
 from upgrader import daily_upgrade_loop
@@ -170,6 +170,7 @@ def main():
             request_queue, playlist_queue
         )
 
+        restore_upload_jobs(app)
         recovered = reliability.STORE.recover()
         logger.info('Recovered %s interrupted tasks', recovered)
         task_holders['notification_task'] = asyncio.create_task(reliability.notification_worker(app.bot))

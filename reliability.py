@@ -34,7 +34,7 @@ class Journal:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS tasks (
                     id TEXT PRIMARY KEY, chat INTEGER, kind TEXT, url TEXT,
-                    message INTEGER, stage TEXT, updated REAL, run_id TEXT
+                    message INTEGER, stage TEXT, updated REAL, run_id TEXT, payload TEXT
                 );
                 CREATE TABLE IF NOT EXISTS outbox (
                     id TEXT PRIMARY KEY, chat INTEGER, message INTEGER,
@@ -48,15 +48,16 @@ class Journal:
             db.row_factory = sqlite3.Row
             yield db
 
-    def register(self, key, chat, kind, url, message=None, stage='queued'):
+    def register(self, key, chat, kind, url, message=None, stage='queued', payload=None):
         with self.connect() as db:
-            db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?)",
-                       (key, chat, kind, clean(url), message, stage, time.time(), RUN_ID))
+            db.execute("INSERT INTO tasks VALUES (?,?,?,?,?,?,?,?,?)",
+                       (key, chat, kind, clean(url), message, stage, time.time(), RUN_ID,
+                        json.dumps(payload) if payload is not None else None))
 
-    def update(self, key, stage, message=None):
+    def update(self, key, stage, message=None, payload=None):
         with self.connect() as db:
-            db.execute("UPDATE tasks SET stage=?, updated=?, message=COALESCE(?,message) WHERE id=?",
-                       (clean(stage)[:300], time.time(), message, key))
+            db.execute("UPDATE tasks SET stage=?, updated=?, message=COALESCE(?,message), payload=COALESCE(?,payload) WHERE id=?",
+                       (clean(stage)[:300], time.time(), message, json.dumps(payload) if payload is not None else None, key))
 
     def finish(self, key):
         with self.connect() as db:
@@ -77,6 +78,17 @@ class Journal:
     def acknowledge(self, key):
         with self.connect() as db:
             db.execute("DELETE FROM outbox WHERE id=?", (key,))
+
+    def previous_uploads(self):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM tasks WHERE kind='upload' AND run_id != ? AND payload IS NOT NULL", (RUN_ID,))]
+
+    def restore(self, row, text, markup):
+        with self.connect() as db:
+            db.execute("UPDATE tasks SET run_id=?, stage=?, updated=? WHERE id=?",
+                       (RUN_ID, 'Awaiting manual upload retry', time.time(), row['id']))
+            self.insert_notice(db, row['chat'], text, markup=markup)
 
     def recover(self):
         """Atomically turn unfinished old-process tasks into pending notices."""
@@ -115,9 +127,9 @@ def register(*args, **kwargs):
         STORE.register(*args, **kwargs)
 
 
-def update(key, stage, message=None):
+def update(key, stage, message=None, payload=None):
     if STORE and key:
-        STORE.update(key, stage, message)
+        STORE.update(key, stage, message, payload)
 
 
 def finish(key):
@@ -155,13 +167,16 @@ class TrackedQueue(asyncio.Queue):
         super().put_nowait(item)
 
 
+def is_critical(text):
+    return str(text).startswith((
+        '❌', '🔥', '⚠️ Upload failed', '⚠️ Proxy/source recovery timed out',
+        '⚠️ Live recording ended', '⚠️ Live-edge recording finished', '⚠️ Skipped', '⚠️ Playlist ended', '⚠️ Live segment', '🚨',
+    ))
+
+
 def remember_notice(chat, text, markup=None, delay=90):
     """Journal important messages before the original delivery attempt."""
-    critical = str(text).startswith((
-        '❌', '🔥', '⚠️ Upload failed', '⚠️ Proxy/source recovery timed out',
-        '⚠️ Live recording ended', '⚠️ Live-edge recording finished', '⚠️ Skipped', '🚨',
-    ))
-    if STORE and critical:
+    if STORE and is_critical(text):
         return STORE.notice(chat, text, markup=markup.to_dict() if markup else None, delay=delay)
     return None
 
